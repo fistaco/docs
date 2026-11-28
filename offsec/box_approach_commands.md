@@ -2408,6 +2408,7 @@ virt-copy-out -a vm_name.vmdk  / fs
 ```
 
 ## Disk image mounting
+
 ```bash
 file disk.dd  # Says the file is a Linux ext4 filesystem
 fdisk -l disk.img  # Check partitions
@@ -2419,6 +2420,7 @@ sudo mount -o ro,loop,offset=$((START_SECTOR*512)) disk.img /mnt/ext4
 ```
 
 ## Wireshark/tshark PCAP analysis
+
 ```bash
 # Extract the data payload as hex
 tshark -r cap.pcap -T fields -e data
@@ -2437,6 +2439,7 @@ tshark -r cap.pcap -Y "tcp.port == 27017 and tcp.len > 0"
 ```
 
 ## Disk image investigation
+
 ```bash
 # Find .service files indicating services/daemons that run on startup
 fd . -e service etc/systemd/system/
@@ -2470,6 +2473,34 @@ uv run bridge_mcp_ghidra.py --transport sse --mcp-host 127.0.0.1 --mcp-port 8081
 ```bash
 # Decrypt with AES-128-CBC
 xxd -r -p ciphertext.hex | openssl enc -d -aes-128-cbc -K $32byte_key -iv 00000000000000000000000000000000 -nopad
+
+# Decrypt with XOR -> uv tool install xortool
+xortool-xor -n -f ciphertext.bin -h $keyHex
+
+# Decrypt ROT-13
+tr 'A-Za-z' 'N-ZA-Mn-za-m' < encrypted.txt
+
+# RSA
+## Public (p + q)
+p=$(BC_LINE_LENGTH=0 bc <<< "($s+sqrt($s*$s-4*$n))/2")
+RsaCtfTool -n "$n" -p "$p" -e "$e" --decrypt "$c"
+## Small e with different n multiple times
+### Set n1,n2,n3 and their corresponding integer ciphertexts c1,c2,c3.
+rsaDir=$(mktemp -d)
+RsaCtfTool --createpub -n "$n1" -e 3 > "$rsaDir/key1.pem"
+RsaCtfTool --createpub -n "$n2" -e 3 > "$rsaDir/key2.pem"
+RsaCtfTool --createpub -n "$n3" -e 3 > "$rsaDir/key3.pem"
+RsaCtfTool --publickey "$rsaDir/key*.pem" --attack hastads --decrypt "$c1,$c2,$c3"
+## Small private exponent d.
+RsaCtfTool --publickey "$publicKeyFile" --attack wiener --decrypt "$c"
+
+```
+
+# Encoding/decoding
+
+```bash
+# Decode arbitrarily encoded strings -> cargo install ciphey
+ciphey -t $encoded -r $knownPlaintext -d
 ```
 
 ## Running ARM binaries
@@ -2482,4 +2513,114 @@ dpkg-deb -x libc6_arm64.deb arm64-root
 
 # Run the binary
 qemu-aarch64 -cpu max -L arm64-root/usr ./binary
+```
+
+# OCR
+
+```bash
+# sudo apt install tesseract-ocr tesseract-ocr-eng
+tesseract img.png stdout --psm 6
+```
+
+# File carving
+
+```bash
+# Hidden streams or images in video file
+ffprobe -v error -show_streams -show_format "$videoFile"
+# Set streamIndex from ffprobe; do not assume the default video/audio stream.
+ffmpeg -v error -i "$videoFile" -map "0:$streamIndex" -frames:v 1 "$attachedPng"
+ffmpeg -v error -i "$videoFile" -map "0:$streamIndex" -c copy "$extraAudioFile"
+
+# Java reversing
+javap -c -p "$javaClass" > "$bytecodeTxt"
+jar tf "$javaJar"
+javap -c -p -classpath "$javaJar" "$fullyQualifiedClass" > "$bytecodeTxt"
+grep -nE 'String |charAt|equals|reverse|Base64|xor|ixor|apply|brew|validate' "$bytecodeTxt"
+```
+
+## Pwn - Angr stack overflow detection
+
+```python
+#!/usr/bin/env python3
+"""Solve an easy stack smashing CTF challenge with angr and write the payload.
+
+The payload is written to ./angr_payload.bin relative to the *current
+working directory* from which this script is run.
+"""
+import sys
+from pathlib import Path
+
+import angr
+
+BINARY="pancakes"
+
+try:
+    import claripy
+except ModuleNotFoundError:  # some angr 10 wheels bundle claripy under angr
+    claripy = angr.claripy
+
+# This script lives in tudctf-2025-challenges/pwn/stacking-pancakes/
+CHAL_DIR = Path(__file__).resolve().parent / "files"
+BIN = CHAL_DIR / BINARY
+
+# 64-byte buf + 5 * 16-byte ingredient buffers + 8 bytes padding
+# + 4-byte ingredient3_count + 4-byte ingredient4_count.
+INPUT_LEN = 160
+
+
+class SymbolicScanf(angr.SimProcedure):
+    """Model scanf("%s", buf) as a fixed-size symbolic input write."""
+
+    def run(self, fmt, dest):
+        chars = [claripy.BVS(f"c{i}", 8) for i in range(INPUT_LEN)]
+
+        for i, c in enumerate(chars):
+            self.state.memory.store(dest + i, c)
+            # scanf("%s") stops at whitespace, so the real payload cannot
+            # contain any of these bytes.
+            self.state.add_constraints(
+                c != 0x09,  # tab
+                c != 0x0a,  # newline
+                c != 0x0b,  # vertical tab
+                c != 0x0d,  # carriage return
+                c != 0x20,  # space
+            )
+
+        # Real scanf writes a NUL after the token.
+        self.state.memory.store(dest + INPUT_LEN, claripy.BVV(0, 8))
+        self.state.globals["chars"] = chars
+        return 1
+
+
+def main():
+    proj = angr.Project(str(BIN), auto_load_libs=False)
+    proj.hook_symbol("__isoc99_scanf", SymbolicScanf())
+
+    simgr = proj.factory.simulation_manager(proj.factory.entry_state())
+
+    # system@plt is reached only when all of the ingredient checks pass.
+    target = proj.loader.main_object.plt["system"]
+    print(f"[*] exploring for system@plt = {target:#x}")
+    simgr.explore(find=target)
+
+    if not simgr.found:
+        print("[-] no path found")
+        return 1
+
+    found = simgr.found[0]
+    payload = bytes(found.solver.eval(c) for c in found.globals["chars"])
+
+    print(f"[+] payload ({len(payload)} bytes):")
+    print(repr(payload))
+
+    out_path = Path.cwd() / "angr_payload.bin"
+    out_path.write_bytes(payload)
+
+    print(f"[+] wrote {len(payload)} bytes to {out_path}")
+    print(f"[*] run it with: (cd {CHAL_DIR} && ./{BINARY} < {out_path})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 ```
